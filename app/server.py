@@ -7,6 +7,7 @@ from typing import Optional
 
 from flask import Flask, jsonify, render_template, request
 
+from .drill import run_drill_scenario
 from .network import (
     LINKS,
     MAIN_LINKS,
@@ -118,125 +119,43 @@ def post_reset():
 
 @app.post("/api/drill")
 def post_drill():
-    """Run the acceptance scenario and return each step's first frames.
+    """Run the acceptance scenario on an *isolated* sandbox network.
 
-    Each *switch* step sends exactly one frame immediately after the fibre
-    event, so the reported frame is literally the first frame after the
-    switch.  The stale-entry evidence shows whether the old MAC entry still
-    pointed at a forwarding port while the frame was re-flooded correctly.
+    The self-test always starts from the canonical double-main-up baseline
+    inside a brand-new :class:`Network`.  It never calls ``reset`` or any
+    mutating method on the process-wide ``network`` that backs the manual
+    drill, so manual cut/restore state, MAC tables and frame records are
+    preserved -- even if the script fails halfway.  Requests from another
+    page/tab (cut, restore, send frame) keep operating on the live network
+    under ``_lock`` and are never overwritten by the drill.
+
+    Each returned step carries the full frame (with hops) and a ``snapshot``
+    of the sandbox state captured when that frame was sent; the page replays
+    the topology from that snapshot so link status and frame evidence match.
+    The top-level ``state``/``topology`` describe the *live manual* network.
     """
+    try:
+        sandbox = Network()
+        steps = run_drill_scenario(sandbox)
+    except Exception as exc:  # noqa: BLE001 - any drill failure must be reported
+        # The sandbox is local to this request and discarded; the live
+        # manual network has not been touched.
+        app.logger.exception("self-test scenario failed")
+        return jsonify({"ok": False, "error": f"自测执行中断：{exc}"}), 500
 
-    def summary(frame: dict) -> dict:
-        return {
-            "frame_id": frame["frame_id"],
-            "src": frame["src"],
-            "dst": frame["dst"],
-            "path": frame["path"],
-            "target_routes": frame["target_routes"],
-            "delivered_to": frame["delivered_to"],
-            "target_receptions": frame["target_receptions"],
-            "flood_switches": frame["flood_switches"],
-            "flood_links": frame["flood_links"],
-            "stale_entries": frame["stale_entries"],
-            "loops_prevented": frame["loops_prevented"],
-            "unreachable_reason": frame["unreachable_reason"],
-        }
-
-    def checks(step: dict, expect_unreachable: bool) -> dict:
-        frame = step["frame"]
-        loop_ok = loop_audit["loop_free"]
-        if expect_unreachable:
-            return {
-                "exactly_once": frame["target_receptions"] == 0,
-                "unreachable_reported": frame["unreachable_reason"] is not None,
-                "loop_free": loop_ok,
-            }
-        return {
-            "exactly_once": frame["target_receptions"] == 1,
-            "unreachable_reported": frame["unreachable_reason"] is None,
-            "loop_free": loop_ok,
-        }
-
-    steps = []
+    all_pass = all(all(s["checks"].values()) for s in steps)
     with _lock:
-        network.reset()
-
-        # Warm up the MAC tables in both directions.
-        baseline1 = network.send_frame("T1", "T3")
-        baseline2 = network.send_frame("T3", "T1")
-        loop_audit = network.loop_audit()
-        step = {
-            "name": "baseline",
-            "description": "双主链路正常，双向学习 T1/T3",
-            "event": None,
-            "frame": summary(baseline2),
-            "extra_frames": [summary(baseline1)],
-        }
-        step["checks"] = checks(step, expect_unreachable=False)
-        steps.append(step)
-
-        event = network.cut_main("m23")
-        first = network.send_frame("T1", "T3")
-        loop_audit = network.loop_audit()
-        step = {
-            "name": "cut-m23",
-            "description": "m23 断纤，s13 接管；切换后第一帧 T1 → T3",
-            "event": event,
-            "frame": summary(first),
-        }
-        step["checks"] = checks(step, expect_unreachable=False)
-        steps.append(step)
-
-        event = network.restore_main("m23")
-        first = network.send_frame("T1", "T3")
-        loop_audit = network.loop_audit()
-        step = {
-            "name": "restore-m23",
-            "description": "m23 恢复，s13 重新阻塞；切换后第一帧 T1 → T3",
-            "event": event,
-            "frame": summary(first),
-        }
-        step["checks"] = checks(step, expect_unreachable=False)
-        steps.append(step)
-
-        # Warm up T2 in all tables while the chain is complete, so the
-        # cut-m12 step also has old entries to invalidate.
-        network.send_frame("T2", "T1")
-        network.send_frame("T1", "T2")
-        event = network.cut_main("m12")
-        first = network.send_frame("T1", "T2")
-        loop_audit = network.loop_audit()
-        step = {
-            "name": "cut-m12",
-            "description": "m12 断纤，s13 承载 T1 → T2；切换后第一帧",
-            "event": event,
-            "frame": summary(first),
-        }
-        step["checks"] = checks(step, expect_unreachable=False)
-        steps.append(step)
-
-        event = network.cut_main("m23")
-        isolated = network.send_frame("T1", "T2")
-        loop_audit = network.loop_audit()
-        step = {
-            "name": "both-cut",
-            "description": "双主链路同时断开，T1 → T2 应判定不可达",
-            "event": event,
-            "frame": summary(isolated),
-        }
-        step["checks"] = checks(step, expect_unreachable=True)
-        steps.append(step)
-        network.restore_main("m12")
-        network.restore_main("m23")
-
-        all_pass = all(all(s["checks"].values()) for s in steps)
-        return jsonify({
+        live_state = network.state()
+    return jsonify(
+        {
             "ok": True,
+            "isolated": True,
             "all_pass": all_pass,
             "steps": steps,
-            "state": network.state(),
+            "state": live_state,
             "topology": _topology(),
-        })
+        }
+    )
 
 
 if __name__ == "__main__":

@@ -25,6 +25,10 @@
       <h2>网络拓扑</h2>
       <div class="badge-stack"><div id="mode-badge" class="badge">主链路正常</div><div id="loop-badge" class="badge small-badge" hidden>无环路</div></div>
     </div>
+    <div id="replay-bar" class="replay-bar" hidden>
+      <span class="replay-info"><span class="replay-dot" aria-hidden="true"></span><span id="replay-label"></span></span>
+      <button id="btn-exit-replay" type="button" class="ghost replay-exit">✕ 退出回看，返回最新手动演练状态</button>
+    </div>
     <div class="topology-wrap">
       <svg id="topology" viewBox="0 0 680 390" role="img" aria-label="三交换机拓扑图">
         <defs>
@@ -155,6 +159,7 @@
       <h2>自测序列</h2>
       <span id="drill-summary" class="badge small-badge" hidden></span>
     </div>
+    <p class="drill-hint">自测在独立沙箱中按固定脚本从“双主链路正常”开始执行，不会改动当前手动演练的链路、MAC 表与收发记录（中途失败也一样）。点击任一已完成步骤，拓扑图会按该帧发出当时的主备链路状态回放；点击“退出回看”返回最新手动演练状态。</p>
     <div id="drill-empty" class="empty">点击“运行断纤/恢复自测”，按脚本逐步执行并逐条判定。</div>
     <ol id="drill-steps" class="drill-steps" hidden></ol>
   </section>

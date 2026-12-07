@@ -1,13 +1,31 @@
 (() => {
   "use strict";
 
+  // ------------------------------------------------------------------ state
+  // livePayload  : latest payload for the real manual drill (the singleton
+  //                Network on the server).  Link controls / MAC tables /
+  //                history always render from this.
+  // liveFrame    : frame overlaid on the live topology after a manual send.
+  // drill        : last /api/drill response (isolated sandbox run).
+  // replay       : when reviewing a drill step, { index, step, payload,
+  //                frame } where payload.state is the frame-time snapshot.
   const state = {
-    latest: null,       // last /api/response payload
-    viewFrame: null,    // frame currently drawn on the topology
-    viewFlood: [],      // flood links of the drawn frame
+    livePayload: null,
+    liveFrame: null,
+    drill: null,
+    replay: null,
+    busy: false,
   };
 
   const el = (id) => document.getElementById(id);
+
+  const STEP_NAMES = {
+    baseline: "基线：双主链路正常",
+    "cut-m23": "断纤 m23（备用接管）",
+    "restore-m23": "恢复 m23（切回主链路）",
+    "cut-m12": "断纤 m12（备用接管）",
+    "both-cut": "双主链路同时断开",
+  };
 
   // ---------------------------------------------------------------- drawing
   // Fixed coordinates matching the SVG viewBox.
@@ -63,7 +81,6 @@
     Object.entries(LINK_GEOM).forEach(([name, points]) => {
       const main = topo.main_links.includes(name);
       const up = main ? st.main_links[name] : true;
-      const blocking = !main && st.standby_active === false ? true : false;
       const activePath = targetLinks.has(name) || pathLinks.has(name);
       const flooded = floodLinks.has(name);
       const pts = points.map((p) => p.join(",")).join(" ");
@@ -135,10 +152,13 @@
             "text-anchor": "middle", fill: "#7c8ba1", "font-size": 8.5,
           }, `${pl.a} ↔ ${pl.b}`));
         } else {
+          const standbyLabel = st.standby_active
+            ? `${name} · ${pl.a} ↔ ${pl.b}（备用，转发接管）`
+            : `${name} · ${pl.a} ↔ ${pl.b}（备用，阻塞）`;
           labelsG.appendChild(svgEl("text", {
             x: 340, y: 242, "text-anchor": "middle",
-            fill: "#b45309", "font-size": 9,
-          }, `${name} · ${pl.a} ↔ ${pl.b}（备用，阻塞）`));
+            fill: st.standby_active ? "#fcd34d" : "#b45309", "font-size": 9,
+          }, standbyLabel));
         }
       }
     });
@@ -195,16 +215,35 @@
     });
   }
 
+  function animateActiveLinks() {
+    const svg = el("topology");
+    const active = svg.querySelectorAll(".link.active");
+    active.forEach((line, i) => {
+      line.style.filter = "drop-shadow(0 0 6px rgba(34,197,94,.9))";
+      line.style.opacity = 0;
+      line.animate?.([{ opacity: 0 }, { opacity: 1 }], { duration: 350, delay: i * 60, fill: "forwards" });
+    });
+  }
+
   // ---------------------------------------------------------------- render
+  function viewPayload() {
+    return state.replay ? state.replay.payload : state.livePayload;
+  }
+
+  function payloadTopology() {
+    const p = viewPayload();
+    return p && p.topology ? p.topology : { links: {} };
+  }
+
   function modeBadge(payload) {
     const st = payload.state;
     const badge = el("mode-badge");
     if (st.standby_active) {
       badge.className = "badge standby";
-      badge.textContent = "备用链路接管中";
+      badge.textContent = state.replay ? "回看：备用链路接管中" : "备用链路接管中";
     } else {
       badge.className = "badge";
-      badge.textContent = "主链路正常";
+      badge.textContent = state.replay ? "回看：主链路正常" : "主链路正常";
     }
   }
 
@@ -230,12 +269,8 @@
     const body = el("result-body");
     const badge = el("frame-id-badge");
     if (frame && !frame.hops) {
-      // Drill summary frames do not carry per-hop rows; show the same
-      // metrics from the summary data instead of an empty table.
-      frame = Object.assign({}, frame, {
-        hops: [],
-        flood_ports: [],
-      });
+      // Defensive: summary-style frames without per-hop rows.
+      frame = Object.assign({}, frame, { hops: [], flood_ports: [] });
     }
     if (!frame) {
       empty.hidden = false;
@@ -246,7 +281,8 @@
     empty.hidden = true;
     body.hidden = false;
     badge.hidden = false;
-    badge.textContent = `帧 #${frame.frame_id} · ${frame.src} → ${frame.dst || "广播"}`;
+    const isReplayFrame = !!state.replay && state.replay.frame === frame;
+    badge.textContent = `${isReplayFrame ? "自测回看 · " : ""}帧 #${frame.frame_id} · ${frame.src} → ${frame.dst || "广播"}`;
     badge.className = "badge small-badge" + (frame.target_receptions > 0 || frame.dst === null ? "" : " fail");
 
     const target = el("metric-target");
@@ -322,9 +358,7 @@
       const td = document.createElement("td");
       td.colSpan = 6;
       td.className = "muted";
-      td.textContent = frame.replay
-        ? "自测摘要帧仅回放路径与泛洪范围；逐跳明细请在发送帧后查看。"
-        : "帧未到达任何交换机。";
+      td.textContent = "帧未到达任何交换机。";
       tr.appendChild(td);
       tbody.appendChild(tr);
     }
@@ -372,17 +406,6 @@
     return note;
   }
 
-  const STEP_NAMES = {
-    baseline: "基线：双主链路正常",
-    "cut-m23": "断纤 m23（备用接管）",
-    "restore-m23": "恢复 m23（切回主链路）",
-    "cut-m12": "断纤 m12（备用接管）",
-    "both-cut": "双主链路同时断开",
-  };
-  let lastPayload = null;
-  function payloadTopology() {
-    return lastPayload ? lastPayload.topology : { links: {} };
-  }
   function linkLabel(topo, link) {
     const ends = topo.links ? topo.links[link] : null;
     return ends ? ends.map((e) => e.replace(":", ".")).join(" ↔ ") : link;
@@ -484,16 +507,56 @@
     });
   }
 
-  function render(payload) {
-    lastPayload = payload;
-    state.latest = payload;
+  function renderLoopBadge(st) {
+    const audit = st.loop_audit;
+    const eln = el("loop-badge");
+    eln.hidden = false;
+    eln.className = "badge small-badge" + (audit.loop_free ? "" : " fail");
+    eln.textContent = audit.loop_free
+      ? `无环路 · 活动交换机链路 ${audit.active_switch_edges.join(" + ")}`
+      : "检测到环路";
+  }
+
+  function renderReplayChrome() {
+    const bar = el("replay-bar");
+    const card = document.querySelector(".topology-card");
+    if (state.replay) {
+      const { index, step } = state.replay;
+      const total = state.drill ? state.drill.steps.length : "";
+      bar.hidden = false;
+      el("replay-label").textContent =
+        `自测回看 ${index + 1}/${total} · ${STEP_NAMES[step.name] || step.name} · 帧 #${step.frame.frame_id}` +
+        "（拓扑 / 路径 / 泛洪 / 收帧均为该帧发出当时）";
+      card.classList.add("replaying");
+    } else {
+      bar.hidden = true;
+      card.classList.remove("replaying");
+    }
+    document.querySelectorAll("#drill-steps li").forEach((li) => {
+      li.classList.toggle(
+        "active",
+        !!state.replay && Number(li.dataset.index) === state.replay.index
+      );
+    });
+  }
+
+  // One render entry point: the topology + result follow the current view
+  // (live manual state or a historical drill snapshot), while the link
+  // controls, MAC tables and history always stay bound to the live drill.
+  function renderAll() {
+    const payload = viewPayload();
+    if (!payload) return;
+    const frame = state.replay ? state.replay.frame : state.liveFrame;
     modeBadge(payload);
-    renderLinkControls(payload);
-    drawTopology(payload, state.viewFrame);
-    renderFrame(state.viewFrame);
-    renderSwitchTables(payload);
-    renderHistory(payload);
+    renderLinkControls(state.livePayload || payload);
+    drawTopology(payload, frame);
+    renderFrame(frame);
+    if (state.livePayload) {
+      renderSwitchTables(state.livePayload);
+      renderHistory(state.livePayload);
+    }
     renderLoopBadge(payload.state);
+    renderReplayChrome();
   }
 
   // ---------------------------------------------------------------- network
@@ -515,9 +578,22 @@
   }
 
   function setBusy(busy) {
+    state.busy = busy;
     el("btn-drill").disabled = busy;
     el("btn-reset").disabled = busy;
     el("btn-send").disabled = busy;
+  }
+
+  async function refreshLiveState() {
+    try {
+      const payload = await api("GET", "/api/state");
+      state.livePayload = payload;
+      // If the user entered replay while the refresh was in flight, keep the
+      // historical view; the stored live payload is used on exit.
+      if (!state.replay) renderAll();
+    } catch (err) {
+      // Background refresh is best effort; keep the last known live payload.
+    }
   }
 
   async function sendFrame() {
@@ -528,9 +604,11 @@
       const dst = el("dst-select").value;
       const type = el("type-select").value;
       const payload = await api("POST", "/api/frames", { src, dst, type });
-      state.viewFrame = payload.frame;
-      render(payload);
-      highlightFrameOnSvg(payload.frame);
+      state.livePayload = payload;
+      state.liveFrame = payload.frame;
+      state.replay = null;
+      renderAll();
+      animateActiveLinks();
     } catch (err) {
       showError(err.message);
     } finally {
@@ -538,57 +616,39 @@
     }
   }
 
-  function highlightFrameOnSvg(frame) {
-    // Re-draw with frame overlay; drawTopology already uses state.viewFrame.
-    drawTopology(lastPayload, frame);
-    const svg = el("topology");
-    const active = svg.querySelectorAll(".link.active");
-    active.forEach((line, i) => {
-      line.style.filter = "drop-shadow(0 0 6px rgba(34,197,94,.9))";
-      line.style.opacity = 0;
-      line.animate?.([{ opacity: 0 }, { opacity: 1 }], { duration: 350, delay: i * 60, fill: "forwards" });
-    });
-  }
-
-  async function cutLink(link) {
+  async function changeLink(link, action) {
     showError("");
     setBusy(true);
     try {
-      const payload = await api("POST", `/api/links/${link}/cut`);
-      state.viewFrame = null;
-      render(payload);
+      const payload = await api("POST", `/api/links/${link}/${action}`);
+      state.livePayload = payload;
+      state.liveFrame = null;
+      // A manual link operation leaves replay and returns to the live view.
+      state.replay = null;
+      renderAll();
     } catch (err) {
       showError(err.message);
     } finally {
       setBusy(false);
     }
   }
-
-  async function restoreLink(link) {
-    showError("");
-    setBusy(true);
-    try {
-      const payload = await api("POST", `/api/links/${link}/restore`);
-      state.viewFrame = null;
-      render(payload);
-    } catch (err) {
-      showError(err.message);
-    } finally {
-      setBusy(false);
-    }
-  }
+  const cutLink = (link) => changeLink(link, "cut");
+  const restoreLink = (link) => changeLink(link, "restore");
 
   async function resetDrill() {
     showError("");
     setBusy(true);
     try {
       const payload = await api("POST", "/api/reset");
-      state.viewFrame = null;
+      state.livePayload = payload;
+      state.liveFrame = null;
+      state.replay = null;
+      state.drill = null;
       el("drill-steps").innerHTML = "";
       el("drill-steps").hidden = true;
       el("drill-empty").hidden = false;
       el("drill-summary").hidden = true;
-      render(payload);
+      renderAll();
     } catch (err) {
       showError(err.message);
     } finally {
@@ -618,16 +678,6 @@
     return checks;
   }
 
-  function renderLoopBadge(st) {
-    const audit = st.loop_audit;
-    const eln = el("loop-badge");
-    eln.hidden = false;
-    eln.className = "badge small-badge" + (audit.loop_free ? "" : " fail");
-    eln.textContent = audit.loop_free
-      ? `无环路 · 活动交换机链路 ${audit.active_switch_edges.join(" + ")}`
-      : "检测到环路";
-  }
-
   function renderDrill(data) {
     const list = el("drill-steps");
     list.innerHTML = "";
@@ -642,33 +692,9 @@
       const li = document.createElement("li");
       li.className = pass ? "pass" : "fail";
       li.dataset.step = step.name;
-      li.title = "点击在拓扑图上回看该步骤的帧";
-      li.style.cursor = "pointer";
-      li.addEventListener("click", () => {
-        const frame = step.frame;
-        state.viewFrame = {
-          frame_id: frame.frame_id,
-          src: frame.src,
-          dst: frame.dst,
-          path: frame.path,
-          target_routes: frame.target_routes,
-          target_receptions: frame.target_receptions,
-          delivered_to: frame.delivered_to,
-          flood_links: frame.flood_links,
-          flood_switches: frame.flood_switches,
-          flood_ports: [],
-          blocked_ports: [],
-          down_ports: [],
-          stale_entries: frame.stale_entries,
-          loops_prevented: frame.loops_prevented,
-          unreachable_reason: frame.unreachable_reason,
-          hops: [],
-          replay: true,
-        };
-        drawTopology(lastPayload, state.viewFrame);
-        renderFrame(state.viewFrame);
-        el("result-card").scrollIntoView({ behavior: "smooth", block: "start" });
-      });
+      li.dataset.index = String(index);
+      li.title = "点击在拓扑图上按该帧发出当时的状态回看";
+      li.addEventListener("click", () => enterReplay(index));
       const head = document.createElement("div");
       head.className = "step-head";
       const title = document.createElement("span");
@@ -682,7 +708,7 @@
 
       const desc = document.createElement("div");
       desc.className = "step-desc";
-      desc.textContent = `${step.description} · 帧 #${step.frame.frame_id}`;
+      desc.textContent = `${step.description} · 自测帧 #${step.frame.frame_id} · 点击回看发帧当时拓扑`;
       li.appendChild(desc);
 
       const meta = document.createElement("div");
@@ -696,11 +722,35 @@
     });
     summary.hidden = false;
     summary.className = "badge small-badge" + (allPass ? "" : " fail");
-    summary.textContent = allPass ? "全部通过" : "存在未通过项";
-    if (data.steps.length) {
-      const last = data.steps[data.steps.length - 1].frame;
-      el("metric-loop").textContent = "自测脚本已逐帧校验";
-    }
+    summary.textContent = allPass
+      ? "全部通过 · 沙箱执行，未改动手动演练"
+      : "存在未通过项 · 沙箱执行，未改动手动演练";
+  }
+
+  function enterReplay(index) {
+    const data = state.drill;
+    if (!data || !data.steps[index]) return;
+    const step = data.steps[index];
+    // Each step carries the exact state snapshot from when its frame was
+    // sent.  Older payloads without snapshots fall back to the live payload.
+    const snapshot = step.snapshot || (state.livePayload ? state.livePayload.state : null);
+    state.replay = {
+      index,
+      step,
+      payload: { topology: data.topology, state: snapshot },
+      frame: step.frame,
+    };
+    showError("");
+    renderAll();
+    el("result-card").scrollIntoView({ behavior: "smooth", block: "start" });
+  }
+
+  async function exitReplay() {
+    if (!state.replay) return;
+    state.replay = null;
+    renderAll();
+    // Pull the freshest manual state (another page may have acted meanwhile).
+    await refreshLiveState();
   }
 
   async function runDrill() {
@@ -708,9 +758,18 @@
     setBusy(true);
     try {
       const data = await api("POST", "/api/drill");
-      state.viewFrame = null;
-      render({ state: data.state, topology: data.topology });
+      state.drill = data;
       renderDrill(data);
+      state.replay = null;
+      // The drill executed on an isolated sandbox; reload the untouched
+      // manual drill state so the main view never shows the script's
+      // temporary topology / tables / records.
+      const live = await api("GET", "/api/state");
+      state.livePayload = live;
+      // Preserve the user's last manual frame overlay when there is one:
+      // it belongs to the manual drill and must not be replaced by the
+      // self-test frames.
+      renderAll();
     } catch (err) {
       showError(err.message);
     } finally {
@@ -723,6 +782,10 @@
     el("btn-send").addEventListener("click", sendFrame);
     el("btn-drill").addEventListener("click", runDrill);
     el("btn-reset").addEventListener("click", resetDrill);
+    el("btn-exit-replay").addEventListener("click", exitReplay);
+    document.addEventListener("keydown", (event) => {
+      if (event.key === "Escape" && state.replay) exitReplay();
+    });
     document.querySelectorAll("[data-cut]").forEach((btn) =>
       btn.addEventListener("click", () => cutLink(btn.dataset.cut)));
     document.querySelectorAll("[data-restore]").forEach((btn) =>
@@ -745,9 +808,18 @@
 
     try {
       const payload = await api("GET", "/api/state");
-      render(payload);
+      state.livePayload = payload;
+      renderAll();
     } catch (err) {
       showError(`初始化失败：${err.message}`);
     }
+
+    // Cross-tab / another-page awareness: quietly refresh the live manual
+    // state.  While replaying a historical step the view is left untouched;
+    // the refreshed payload is shown as soon as replay exits.
+    setInterval(() => {
+      if (state.busy || document.hidden) return;
+      refreshLiveState();
+    }, 4000);
   });
 })();
