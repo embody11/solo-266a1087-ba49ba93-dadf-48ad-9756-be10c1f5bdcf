@@ -1,0 +1,166 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>二层交换链路切换演练台</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+<header>
+  <div class="title-block">
+    <h1>二层交换链路切换演练台</h1>
+    <p class="subtitle">三台首尾相连的二层交换机 · 主链路断开 / 恢复 · 备用链路接管 · 全程无转发环路</p>
+  </div>
+  <div class="header-actions">
+    <button id="btn-drill" class="primary">▶ 运行断纤/恢复自测</button>
+    <button id="btn-reset" class="ghost">重置演练</button>
+  </div>
+</header>
+
+<main>
+  <div class="col col-left">
+  <section class="card topology-card">
+    <div class="card-head">
+      <h2>网络拓扑</h2>
+      <div class="badge-stack"><div id="mode-badge" class="badge">主链路正常</div><div id="loop-badge" class="badge small-badge" hidden>无环路</div></div>
+    </div>
+    <div class="topology-wrap">
+      <svg id="topology" viewBox="0 0 680 390" role="img" aria-label="三交换机拓扑图">
+        <defs>
+          <marker id="arrow-green" viewBox="0 0 10 10" refX="8" refY="5"
+                  markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+            <path d="M 0 0 L 10 5 L 0 10 z" fill="#16a34a"/>
+          </marker>
+          <marker id="arrow-amber" viewBox="0 0 10 10" refX="8" refY="5"
+                  markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+            <path d="M 0 0 L 10 5 L 0 10 z" fill="#f59e0b"/>
+          </marker>
+        </defs>
+
+        <g id="links"></g>
+
+        <g id="switches"></g>
+        <g id="terminals"></g>
+        <g id="labels"></g>
+      </svg>
+    </div>
+    <div class="legend">
+      <span><i class="swatch up"></i>链路正常</span>
+      <span><i class="swatch standby"></i>备用链路（阻塞，不转发）</span>
+      <span><i class="swatch active"></i>本帧走过的链路</span>
+      <span><i class="swatch flood"></i>泛洪范围</span>
+      <span><i class="swatch down"></i>断纤</span>
+    </div>
+  </section>
+  <section class="card tables-card">
+    <div class="card-head"><h2>交换机 MAC 表与端口</h2></div>
+    <div id="switch-tables" class="switch-tables"></div>
+  </section>
+  <section class="card log-card">
+    <div class="card-head"><h2>最近帧记录</h2></div>
+    <table class="history-table">
+      <thead><tr><th>#</th><th>源 → 目的</th><th>路径</th><th>泛洪交换机</th><th>目标收帧</th><th>状态</th></tr></thead>
+      <tbody id="history-body"></tbody>
+    </table>
+  </section>
+  </div>
+  <div class="col col-right">
+  <section class="card control-card">
+    <div class="card-head"><h2>链路控制</h2></div>
+    <div class="link-controls">
+      <div class="link-row" data-link="m12">
+        <span class="link-name">m12 <small>S1.p1 ↔ S2.p1 · 主链路</small></span>
+        <span class="link-state" id="m12-state">正常</span>
+        <span class="link-buttons">
+          <button class="cut" data-cut="m12">断纤</button>
+          <button class="restore" data-restore="m12">恢复</button>
+        </span>
+      </div>
+      <div class="link-row" data-link="m23">
+        <span class="link-name">m23 <small>S2.p2 ↔ S3.p1 · 主链路</small></span>
+        <span class="link-state" id="m23-state">正常</span>
+        <span class="link-buttons">
+          <button class="cut" data-cut="m23">断纤</button>
+          <button class="restore" data-restore="m23">恢复</button>
+        </span>
+      </div>
+      <div class="link-row standby-row">
+        <span class="link-name">s13 <small>S1.p2 ↔ S3.p2 · 备用旁路</small></span>
+        <span class="link-state" id="s13-state">阻塞</span>
+        <span class="link-buttons"><span class="muted">自动接管</span></span>
+      </div>
+    </div>
+
+    <div class="card-head"><h2>发送测试帧</h2></div>
+    <div class="send-controls">
+      <label>源终端
+        <select id="src-select">
+          <option>T1</option><option>T2</option><option>T3</option>
+        </select>
+      </label>
+      <label>目的终端
+        <select id="dst-select">
+          <option>T2</option><option>T1</option><option>T3</option>
+        </select>
+      </label>
+      <label>帧类型
+        <select id="type-select">
+          <option value="unicast">单播</option>
+          <option value="broadcast">广播</option>
+        </select>
+      </label>
+      <button id="btn-send" class="primary">发送帧</button>
+    </div>
+    <p id="send-error" class="error" hidden></p>
+  </section>
+  <section class="card result-card" id="result-card">
+    <div class="card-head">
+      <h2>本帧结果</h2>
+      <span id="frame-id-badge" class="badge small-badge" hidden></span>
+    </div>
+    <div id="result-empty" class="empty">发送一帧或运行自测后，这里会标出走过的链路、泛洪范围与目标收帧次数。</div>
+    <div id="result-body" hidden>
+      <div class="metric-grid">
+        <div class="metric"><span class="metric-label">目标收帧次数</span><strong id="metric-target">0</strong></div>
+        <div class="metric"><span class="metric-label">经过交换机</span><strong id="metric-switches">—</strong></div>
+        <div class="metric"><span class="metric-label">泛洪交换机</span><strong id="metric-flood">—</strong></div>
+        <div class="metric"><span class="metric-label">不可达</span><strong id="metric-unreachable">否</strong></div>
+        <div class="metric"><span class="metric-label">过期表项（旧端口仍通）</span><strong id="metric-stale">—</strong></div>
+        <div class="metric"><span class="metric-label">环路拦截</span><strong id="metric-loop">—</strong></div>
+      </div>
+      <div class="detail-block">
+        <h3>走过的链路</h3>
+        <div id="path-chips" class="chips"></div>
+      </div>
+      <div class="detail-block">
+        <h3>泛洪范围</h3>
+        <div id="flood-chips" class="chips"></div>
+      </div>
+      <div class="detail-block">
+        <h3>过期表项证明（切换后旧表项仍指向仍通端口，但已不被信任）</h3>
+        <div id="stale-chips" class="chips"></div>
+      </div>
+      <div class="detail-block">
+        <h3>逐跳决策</h3>
+        <table class="hops-table">
+          <thead><tr><th>交换机</th><th>入端口</th><th>源 MAC 学习</th><th>决策</th><th>出端口</th><th>说明</th></tr></thead>
+          <tbody id="hops-body"></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+  <section class="card drill-card">
+    <div class="card-head">
+      <h2>自测序列</h2>
+      <span id="drill-summary" class="badge small-badge" hidden></span>
+    </div>
+    <div id="drill-empty" class="empty">点击“运行断纤/恢复自测”，按脚本逐步执行并逐条判定。</div>
+    <ol id="drill-steps" class="drill-steps" hidden></ol>
+  </section>
+  </div>
+</main>
+
+<script src="{{ url_for('static', filename='app.js') }}"></script>
+</body>
+</html>
